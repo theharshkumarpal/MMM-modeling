@@ -1,89 +1,93 @@
 # Marketing Mix Modeling (MMM) — Weekly Dataset Analysis
 
-## Overview
-This repository models 2 years of weekly marketing and revenue data (`MMM Weekly.csv`, 104 weeks from `2023-09-17` to `2025-09-07`) using a leakage-free time-series evaluation.
+**Bottom line:** **No pooled Ridge model beats the "last week" baseline on MAE, in 5-fold cross-validation (`$59,232` vs `$48,137`) or on the 17-week holdout (`$64,470` vs `$34,679`).** An even simpler **Instagram on/off median** baseline achieves `MAE = $35,186` in CV and `$32,311` on the holdout.
 
-Rather than optimizing for in-sample fit, the pipeline is structured to be **honest and interview-defensible**:
-- Strict chronological split: first **87 weeks** for 5-fold `TimeSeriesSplit` development CV, and the final **17 weeks** (`2025-05-18` to `2025-09-07`) held out untouched for final evaluation.
-- All preprocessing (`StandardScaler`) and hyperparameter tuning (`RidgeCV` with inner `TimeSeriesSplit`) are inside `sklearn.pipeline.Pipeline` within each training window.
-- Every model is compared against simple time-ordered baselines (`train_mean`, `last_week`, `ma_4w`) in **revenue units ($)**.
-
-Implemented in both:
-- **`mmm_model.py`** — reproducible end-to-end Python script
-- **`mmm_model.ipynb`** — interactive notebook with the exact same pipeline and outputs
+> **Evaluation disclosure:** The 17-week holdout (`2025-05-18` to `2025-09-07`) results were already seen in an earlier iteration of this project. Nothing in this revision was chosen using the holdout, and it should be treated as a post-hoc check rather than a blind test set.
 
 ---
 
-## Environment Setup & How to Run
+## Overview & Setup
+This repository evaluates 104 weekly observations (`2023-09-17` to `2025-09-07`) in `MMM Weekly.csv` using a leakage-free `sklearn.pipeline.Pipeline` (`StandardScaler` + inner-CV `RidgeCV`) on the first 87 weeks (5-fold `TimeSeriesSplit`) and the final 17 weeks as a holdout. Both `mmm_model.py` and `mmm_model.ipynb` implement the exact same logic.
 
-1. **Clone the repository**
-   ```bash
-   git clone https://github.com/theharshkumarpal/MMM-modeling.git
-   cd MMM-modeling
-   ```
-2. **Create a virtual environment & install dependencies**
-   ```bash
-   python3 -m venv venv
-   source venv/bin/activate  # On Windows: venv\Scripts\activate
-   pip install -r requirements.txt
-   ```
-3. **Run the script or notebook**
-   ```bash
-   python3 mmm_model.py
-   # or
-   jupyter notebook mmm_model.ipynb
-   ```
+```bash
+git clone https://github.com/theharshkumarpal/MMM-modeling.git
+cd MMM-modeling
+python3 -m venv venv && source venv/bin/activate
+pip install -r requirements.txt
+python3 mmm_model.py
+```
 
 ---
 
-## Data Diagnostics (Why Naive MMM Fails Here)
-- **Bimodal revenue distribution:** `min = $1.00` (8 weeks floored at `$1`), `median = $972.07`, `mean = $49,053.95`, `max = $398,453.53`.
-  - When `instagram_spend > 0` (41 weeks), mean revenue is **`$123,314`** (median `$83,124`).
-  - When `instagram_spend == 0` (63 weeks), mean revenue is **`$726`** (max `$1,771`).
-- **Sparse channels:** `google_spend` (56.7% zeros), `tiktok_spend` (65.4% zeros), `instagram_spend` (60.6% zeros), `snapchat_spend` (60.6% zeros), `promotions` (78.8% zeros).
-- **`social_followers` step-change:** `0` for the entire first 26 weeks (`2023-09-17` to `2024-03-10`), then jumps abruptly to `51,091` and grows linearly to `143,477`.
-- **Why Fold 1 fails in `TimeSeriesSplit`:** Fold 1 trains on only 17 weeks (`2023-09-17` to `2024-01-14`, `mean = $71k`, `social_followers == 0` everywhere) and predicts on `2024-01-14` to `2024-04-21` where revenue drops sharply and `social_followers` jumps to `51k+`.
+## 1. Data Investigation (Evidence Before Modeling)
+- **Two extreme revenue regimes tied to `instagram_spend > 0`:**
+  - **Instagram ON (`n = 41` weeks):** `mean = $123,314`, `median = $83,124`, `max = $398,454`. Alternates with off-weeks in 1–11 week bursts throughout the 2 years (not a single launch window).
+  - **Instagram OFF (`n = 63` weeks):** `mean = $726`, `median = $744`, `max = $1,771`.
+- **8 weeks with `revenue == $1.00`:**
+  - All 8 occur at the highest prices in the dataset (`average_price` between `$109.77` and `$113.38`), even on 6 weeks where `instagram_spend` is `$2,263–$2,892`.
+  - Within both regimes, `revenue` is strongly negatively correlated with `average_price` (`r = -0.892` when Instagram is ON; `r = -0.906` when OFF).
+  - *Hypothesis:* The `$1.00` values are a hard lower-bound clamp (e.g., `max(1.0, revenue)`) in a synthetic data generator or ETL pipeline whenever high price pushes simulated revenue below `$1`, rather than random missing-value placeholders.
+- **`social_followers` step-change:** Exactly `0` for the first 26 weeks (`2023-09-17` to `2024-03-10`), then jumps by `+51,091` on `2024-03-17` and grows by `mean = +1,200/week` (`min = +246`, `max = +2,189`).
+- **Synthetic-like marginals:** `average_price` (`mean = 99.96, std = 6.50, skew = 0.10`) and `emails_send` (`mean = 120,691, std = 25,158, skew = 0.15`) look approximately Gaussian.
+- **What must be confirmed about the data's source:** Whether `MMM Weekly.csv` is synthetic/simulated or real business data—specifically: (1) why `revenue` clamps at `$1.00` when `average_price >= ~110`, (2) why `instagram_spend > 0` coincides with a ~170x revenue jump, and (3) why `social_followers` starts at `51,091` in week 26. No rows were deleted.
 
 ---
 
-## One-at-a-Time Ablations (Dev CV Only, Holdout Untouched)
+## 2. Baselines vs. Pooled Ridge Models (Revenue Units)
 
-| Variant | Dev Mean R² | Folds 2–5 R² | Dev Mean MAE ($) | Decision |
-|---|---|---|---|---|
-| Base Pipeline (`log1p` spend, raw `y`) | -2.810 | `[0.303, 0.230, 0.344, 0.372]` | 61,406 | Baseline model |
-| `+ log1p(revenue)` target | -16,069.572 | `[0.202, 0.242, -0.186, 0.091]` | 479,438 | Rejected (exponential blow-up in Fold 1) |
-| `+ geometric adstock (λ=0.3)` | -1.640 | `[-0.017, 0.084, -0.073, 0.150]` | 62,693 | Rejected (hurts Folds 2–5 & MAE) |
-| `+ Hill saturation (s=1.0)` | -2.673 | `[0.321, 0.241, 0.372, 0.390]` | 60,560 | Slight help; similar to `log1p` |
-| `+ trend & seasonality` | -2.759 | `[-0.014, 0.205, -0.019, 0.166]` | 68,455 | Rejected (hurts Folds 2–5 & MAE) |
-| **`+ zero-spend indicators`** | **-2.591** | **`[0.446, 0.244, 0.381, 0.408]`** | **59,232** | **Kept** (best Folds 2–5 R² & MAE) |
+### Development CV (5-Fold `TimeSeriesSplit`, Weeks 1–87)
+| Model / Baseline | Fold 1 R² | Fold 2 R² | Fold 3 R² | Fold 4 R² | Fold 5 R² | Mean MAE ($) | Mean WAPE |
+|---|---|---|---|---|---|---|---|
+| Baseline: `train_mean` | -4.712 | -0.020 | -0.166 | -0.817 | -0.116 | 74,640 | 306.4% |
+| Baseline: `last_week` | -8.221 | -1.264 | -1.184 | 0.473 | -0.337 | 48,137 | 198.3% |
+| Baseline: `ma_4w` | -8.107 | -0.274 | -0.529 | 0.323 | -0.846 | 58,842 | 255.7% |
+| **Baseline: `ig_on_off_med`** | **0.887** | **0.302** | **0.348** | **-0.249** | **0.543** | **35,186** | **72.3%** |
+| Single-Stage Ridge (`+ zero_ind`) | -14.434 | 0.446 | 0.244 | 0.381 | 0.408 | 59,232 | 319.8% |
+| Two-Stage Mediation Ridge | -3.147 | 0.214 | 0.356 | 0.405 | 0.392 | 55,168 | 247.8% |
 
----
-
-## Model vs. Baselines (Revenue Units)
-
-### Development CV (5-Fold `TimeSeriesSplit` on Weeks 1–87)
-| Model / Baseline | Fold 1 R² | Fold 2 R² | Fold 3 R² | Fold 4 R² | Fold 5 R² | Mean MAE ($) |
-|---|---|---|---|---|---|---|
-| Baseline: `train_mean` | -4.712 | -0.020 | -0.166 | -0.817 | -0.116 | 74,640 |
-| Baseline: `last_week` | -8.221 | -1.264 | -1.184 | 0.473 | -0.337 | 48,137 |
-| Baseline: `ma_4w` | -8.107 | -0.274 | -0.529 | 0.323 | -0.846 | 58,842 |
-| Single-Stage Ridge (`+ zero_ind`) | -14.434 | 0.446 | 0.244 | 0.381 | 0.408 | 59,232 |
-| Two-Stage Mediation Ridge | -3.147 | 0.214 | 0.356 | 0.405 | 0.392 | 55,168 |
-
-### Final Holdout (Last 17 Weeks: `2025-05-18` to `2025-09-07`)
-| Model / Baseline | Holdout R² | Holdout MAE ($) | Holdout MAPE (%) |
+### 17-Week Holdout (`2025-05-18` to `2025-09-07`)
+| Model / Baseline | Holdout R² | Holdout MAE ($) | Holdout WAPE |
 |---|---|---|---|
-| Baseline: `last_week` | **-0.024** | **34,679** | 270,355% |
-| Baseline: `train_mean` | -0.095 | 50,072 | 308,386% |
-| Baseline: `ma_4w` | -0.198 | 38,371 | **212,374%** |
-| Single-Stage Ridge (`+ zero_ind`) | -0.510 | 64,470 | 313,055% |
-| Two-Stage Mediation Ridge | -0.738 | 70,696 | 373,073% |
+| **Baseline: `ig_on_off_med`** | **0.275** | **32,311** | **94.6%** |
+| Baseline: `last_week` | -0.024 | 34,679 | 101.6% |
+| Baseline: `ma_4w` | -0.198 | 38,371 | 112.4% |
+| Baseline: `train_mean` | -0.095 | 50,072 | 146.6% |
+| Single-Stage Ridge (`+ zero_ind`) | -0.510 | 64,470 | 188.8% |
+| Two-Stage Mediation Ridge | -0.738 | 70,696 | 207.0% |
 
-> **Honest takeaway:** **Neither Ridge model beats the simple `last_week` or `train_mean` baselines on the 17-week final holdout.** While both models beat `train_mean` on Dev Folds 2–5 (`R² ≈ 0.21–0.45`), they over-predict during Summer 2025 when `social_followers` extrapolates above its training maximum (`143k` vs `120k`) and `instagram_spend > 0` weeks yield lower revenue (`$71k` vs `$136k` in training). Note that MAPE is extreme (`>200,000%`) across all models because 8 weeks have `revenue = $1.00`.
+*Hypotheses for why pooled Ridge fails:*
+- **Fold 1 (`R² = -14.434`):** *Hypothesis:* With only 17 training rows, `social_followers == 0` everywhere in training, and Q4 spikes (`$398k`) in training vs. low spring revenue (`$9k` mean) in test, Ridge under-regularizes (`alpha = 1.21`) and extrapolates wildly when `social_followers` jumps to `51k+`.
+- **Holdout (`R² = -0.510`):** *Hypothesis:* A single linear model must bridge a 170x regime gap (`$726` vs `$123k`), causing large errors on off-weeks, while `social_followers` extrapolates above its training maximum (`143k` vs `120k`) during a lower-revenue summer (`$71k` mean on IG-on weeks vs `$136k` in training).
 
 ---
 
-## Two-Stage Causal Mediation Analysis
+## 3. Feature Selection (Revision Made After Earlier Results)
+**Pre-committed rule (stated before comparing variants):** Select the single variant with the lowest **Mean 5-Fold Dev CV MAE** across all 5 folds (including Fold 1).
+
+| Variant | Dev Mean R² | Dev Mean MAE ($) | Dev Mean WAPE |
+|---|---|---|---|
+| Base Pipeline (`log1p` spend, raw `y`) | -2.810 | 61,406 | 331.3% |
+| `+ log1p(revenue)` target | -16,069.572 | 479,438 | 5,108.4% |
+| `+ geometric adstock (λ=0.3)` | -1.640 | 62,693 | 281.7% |
+| `+ Hill saturation (s=1.0)` | -2.673 | 60,560 | 326.8% |
+| `+ trend & seasonality` | -2.759 | 68,455 | 337.6% |
+| **`+ zero-spend indicators` (Selected)** | **-2.591** | **59,232** | **319.8%** |
+
+---
+
+## 4. Two-Part Modelling (Instagram-ON vs. Instagram-OFF)
+Modeling the two regimes separately (still without tuning on the holdout):
+- **Instagram-ON (`n = 41` total: `33` Dev, `8` Holdout):**
+  - Dev CV (`n_tr = 8, 13, 18, 23, 28`, `n_te = 5`): Ridge R² = `[-0.262, 0.778, 0.900, -0.120, 0.788]`, MAE = `$18,230–$97,759`, WAPE = `19.6%–52.6%` (beats subgroup median baseline on every fold).
+  - Holdout (`n = 8`): `R² = 0.619`, `MAE = $29,926`, `WAPE = 41.9%` (vs. median baseline `MAE = $68,153`).
+  - **Sample size caveat:** `n = 41` (`8–28` training rows in CV for 14 features) is **too small** to reliably estimate individual channel coefficients.
+- **Instagram-OFF (`n = 63` total: `54` Dev, `9` Holdout):**
+  - Dev CV (`n_tr = 9–45`, `n_te = 9`): Ridge R² = `[0.781, 0.860, 0.541, 0.716, 0.952]`, MAE = `$90–$222`, WAPE = `13.5%–39.4%`.
+  - Holdout (`n = 9`): `R² = 0.648`, `MAE = $112`, `WAPE = 10.6%` (vs. median baseline `MAE = $452`).
+
+---
+
+## 5. Two-Stage Causal Mediation Analysis
 
 ```mermaid
 flowchart LR
@@ -93,33 +97,20 @@ flowchart LR
     D["Direct Drivers (Price, Promotions, Email, SMS)"] --> R
 ```
 
-- **Implementation:** Stage (a) predicts `log1p(google_spend)` from social/display channels and generates **out-of-fold** predictions (`google_spend_hat_log`) inside each training window. Stage (b) predicts `revenue` from `google_spend_hat_log` plus the direct drivers.
-- **Causal assumptions required:** (1) Sequential ignorability (no unmeasured confounders of Social/Display → Google, Social/Display → Revenue, or Google → Revenue); (2) Correct temporal ordering within the week; (3) No reverse causality (e.g., revenue targets driving ad budgets).
-- **What the data actually shows:** Stage (a) achieves **negative R² in every fold and on the holdout** (`[-4.586, -1.269, -0.043, -0.175, -0.087]`, Holdout `-0.184`), and raw correlations between social channels and `google_spend` are between `-0.095` and `+0.145`. **This dataset does not support the hypothesis that social spend drives Google spend or that Google spend mediates revenue.**
+- Stage (a) predicts `log1p(google_spend)` from social/display channels using out-of-fold predictions; Stage (b) predicts `revenue` from `google_spend_hat_log` + direct drivers.
+- **Result:** Stage (a) achieves **negative R² in every fold (`[-4.586, -1.269, -0.043, -0.175, -0.087]`) and on the holdout (`-0.184`)**. This dataset does not support the hypothesis that social spend drives Google spend or that Google mediates revenue.
+- **Causal limitations:** Observational weekly data without randomization or instruments cannot rule out unmeasured confounding (e.g., launching Instagram campaigns during planned high-demand weeks) or reverse causality.
 
 ---
 
-## Coefficient Sign Stability (Across 5 Dev Folds)
-- **Consistently Positive (`+5/5` folds):** `instagram_spend_log`, `instagram_spend_active`, `sms_send`, `snapchat_spend_active`
-- **Consistently Negative (`-5/5` folds):** `average_price`, `tiktok_spend_log`, `tiktok_spend_active`
-- **Unstable (sign flips across folds):** `facebook_spend_log` (`+1/-4`), `google_spend_log` (`+1/-4`), `promotions` (`+1/-4`), `emails_send` (`+2/-3`), `social_followers` (`+2/-2/0:1`)
+## 6. Coefficient Sign Stability (Pooled Single-Stage Ridge, 5 Dev Folds)
+- **Consistently Positive (`+5/5`):** `instagram_spend_log`, `instagram_spend_active`, `sms_send`, `snapchat_spend_active`
+- **Consistently Negative (`-5/5`):** `average_price`, `tiktok_spend_log`, `tiktok_spend_active`
+- **Unstable (sign flips):** `facebook_spend_log` (`+1/-4`), `google_spend_log` (`+1/-4`), `promotions` (`+1/-4`), `emails_send` (`+2/-3`), `social_followers` (`+2/-2/0:1`)
 
----
-
-## Diagnostic Plots
-- **Out-of-Sample Predictions & Residuals**
-  ![Residuals](./outputs/residuals.png)
-- **Standardized Ridge Coefficients & Sign Stability**
-  ![Feature Importance](./outputs/feature_importance.png)
-- **Baseline vs. Model MAE Comparison**
-  ![CV Comparison](./outputs/cv_comparison.png)
-
----
-
-## Limitations & What This Data Cannot Prove
-1. **No causal proof:** Observational weekly spend without randomization, experiments, or instruments cannot rule out budget-setting confounders (e.g., launching Instagram campaigns during planned high-demand weeks).
-2. **Small sample & regime shifts:** With `n = 104` weeks, 8 `$1` weeks, and a sudden `0 → 51,091` jump in `social_followers` at week 26, early folds and out-of-range extrapolations are unstable.
-3. **Holdout underperformance:** No tested linear model outperforms `last_week` persistence on the 17-week Summer 2025 holdout.
+![Residuals](./outputs/residuals.png)
+![Feature Importance](./outputs/feature_importance.png)
+![CV Comparison](./outputs/cv_comparison.png)
 
 ---
 
